@@ -244,6 +244,10 @@
       color:#365b62;
     }
     .error{color:#a32d2d;white-space:pre-wrap}
+    .license{margin:-4px 0 16px;padding:10px 14px;border:1px solid;border-radius:9px;font-weight:600}
+    .license.ok{color:#1f6b3a;background:#e8f3eb;border-color:#9bc8ac}
+    .license.bad{color:#a32d2d;background:#fde9e7;border-color:#e4aaa5}
+    .license.info{color:#76530d;background:#fff3d6;border-color:#e6c977}
     .empty{text-align:center;padding:35px;color:var(--muted)}
     .toast{
       position:fixed;
@@ -518,8 +522,9 @@
         $("attemptResult").dispatchEvent(new Event("input"));
       }
     }
-    async function call(action, data = {}) {
-      setBusy(true);
+    async function call(action, data = {}, quiet = false) {
+      // quiet = ไม่ล็อกปุ่มระหว่างรอ
+      if (!quiet) setBusy(true);
       try {
         let response;
         try {
@@ -554,8 +559,50 @@
         }
         return result.data;
       } finally {
-        setBusy(false);
+        if (!quiet) setBusy(false);
       }
+    }
+    function bindLicenseCheck() {
+      const box = $("newLicense");
+      let timer;
+      let lastGid = "";
+      let sequence = 0;
+      function show(kind, lines) {
+        box.className = "license " + kind;
+        box.innerHTML = lines.map(line => `<div>${esc(line)}</div>`).join("");
+      }
+      async function run(gid) {
+        const current = ++sequence;
+        const stale = () => current !== sequence || !box.isConnected;
+        show("info", ["กำลังตรวจสอบใบขับขี่..."]);
+        try {
+          const info = await call("checkLicense", { gid }, true);
+          if (stale()) return;
+          if (!info.found) return show("bad", ["ไม่พบข้อมูล ติดต่อ Safety"]);
+          show(info.expired ? "bad" : "ok", [
+            "ประเภท : " + info.licenseType,
+            "วันหมดอายุ : " + info.expiryText,
+            "สถานะ : " + (info.expired ? "ใบขับขี่หมดอายุ ติดต่อ Safety" : "ปกติ")
+          ]);
+        } catch (error) {
+          if (stale()) return;
+          lastGid = "";
+          show("info", ["ตรวจสอบใบขับขี่ไม่ได้ กรุณาลองใหม่"]);
+        }
+      }
+      return (value, delay) => {
+        const gid = value.trim().toUpperCase();
+        if (gid === lastGid) return;
+        clearTimeout(timer);
+        lastGid = gid;
+        sequence++;
+        box.className = "license hidden";
+        box.innerHTML = "";
+        if (!/^[A-Z0-9_.-]{6,80}$/.test(gid)) return;
+        timer = setTimeout(() => {
+          if (box.isConnected) run(gid);
+        }, delay);
+      };
     }
     function closeModal(force = false) {
       if (state.forcedPassword && !force) return;
@@ -1102,6 +1149,9 @@
             <input id="${prefix}Department" maxlength="200" autocomplete="off">
           </div>
         </div>
+        ${prefix === "new"
+          ? '<div id="newLicense" class="license hidden" role="status"></div>'
+          : ""}
       `;
     }
     function bindQR(prefix, formId) {
@@ -1112,6 +1162,7 @@
       );
       let timer;
       let lastParsed = "";
+      const checkLicense = prefix === "new" ? bindLicenseCheck() : () => {};
       function nextActionField() {
         return $(formId).querySelector(
           "#attemptResult,#receiverStaffId,textarea"
@@ -1128,9 +1179,11 @@
           fields[0].value = person.gid;
           fields[1].value = person.name;
           fields[2].value = person.department;
+          checkLicense(person.gid, 0);
           return true;
         } catch (err) {
           fields.forEach(field => field.value = "");
+          checkLicense("", 0);
           if (showError) error.textContent = err.message;
           return false;
         }
@@ -1139,6 +1192,7 @@
         clearTimeout(timer);
         if (input.value.trim()) {
           fields.forEach(field => field.value = "");
+          checkLicense("", 0);
         }
         error.textContent = "";
         timer = setTimeout(() => parse(true),120);
@@ -1161,6 +1215,7 @@
           clearTimeout(timer);
           lastParsed = input.value;
           error.textContent = "";
+          if (index === 0) checkLicense(field.value, 900);
         };
         field.onkeydown = event => {
           if (event.key !== "Enter") return;
