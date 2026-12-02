@@ -1482,7 +1482,70 @@ async function login(db, data) {
   };
 }
 
-async function dispatch(request, db, data) {
+// วันที่ปฏิทินตามเวลาไทย (YYYY-MM-DD)
+function bangkokDay(value) {
+  const time = new Date(value).getTime();
+  if (!Number.isFinite(time)) return "";
+  const shifted = new Date(time + 7 * 3600000);
+  return shifted.getUTCFullYear() > 9999 ? "9999-12-31" : shifted.toISOString().slice(0, 10);
+}
+
+function summarizeLicense(rows, today) {
+  // เลือกใบที่หมดอายุไกลที่สุด (ปี 2999 / 9999 = ตลอดชีพ)
+  let best = null;
+  for (const row of rows) {
+    const day = row?.expiry ? bangkokDay(row.expiry) : "";
+    if (day && (!best || day > best.day)) {
+      best = { day, type: String(row.licenseType || "-") };
+    }
+  }
+  if (!best) return { found: false };
+
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const [year, month, date] = best.day.split("-");
+  const lifetime = Number(year) >= 2999;
+  return {
+    found: true,
+    licenseType: best.type,
+    expiryText: lifetime
+      ? "ไม่มีวันหมดอายุ"
+      : `${date}-${months[Number(month) - 1]}-${year.slice(-2)}`,
+    expired: !lifetime && best.day < today
+  };
+}
+
+async function checkLicense(env, data) {
+  const gid = text(data.gid, "GID", 80);
+  if (!/^[A-Za-z0-9_.-]+$/.test(gid)) {
+    throw new AppError("รูปแบบ GID ไม่ถูกต้อง");
+  }
+  if (!env.LICENSE_FLOW_URL || !env.LICENSE_FLOW_KEY) {
+    throw new AppError("ยังไม่ได้ตั้งค่าการตรวจใบขับขี่", 503);
+  }
+
+  let rows;
+  try {
+    const response = await fetch(env.LICENSE_FLOW_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ gid: gid.toUpperCase(), key: env.LICENSE_FLOW_KEY }),
+      signal: AbortSignal.timeout(20000)
+    });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    rows = await response.json();
+    if (!Array.isArray(rows)) throw new Error("Invalid response");
+  } catch (error) {
+    // ไม่บันทึก URL ของ flow ลง log
+    console.error("License flow failed:", error.name);
+    throw new AppError("ตรวจสอบใบขับขี่ไม่ได้ กรุณาลองใหม่", 502);
+  }
+
+  return summarizeLicense(rows, bangkokDay(Date.now()));
+}
+
+async function dispatch(request, env, data) {
+  const db = env.DB;
   if (data.action === "login") return login(db, data);
 
   const user = await authenticated(request, db, data);
@@ -1499,6 +1562,9 @@ async function dispatch(request, db, data) {
 
     case "bootstrap":
       return bootstrap(db, user);
+
+    case "checkLicense":
+      return checkLicense(env, data);
 
     case "mainView": {
       const [base, history] = await Promise.all([
@@ -1616,7 +1682,7 @@ export default {
 
       if (url.pathname === "/api/login") data.action = "login";
 
-      const result = await dispatch(request, env.DB, data);
+      const result = await dispatch(request, env, data);
       return respond({ ok: true, data: result });
     } catch (error) {
       if (error instanceof AppError) {
